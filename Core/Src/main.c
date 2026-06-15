@@ -47,22 +47,41 @@ TIM_HandleTypeDef htim2;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-// ── RX variables ────────────────────────────────────────────
 CAN_RxHeaderTypeDef RxHeader;
 uint8_t             RxData[8];
-volatile uint8_t    rxFlag    = 0;
-volatile uint32_t   rxCounter = 0;
-
-// ── TX variables (for sending ACK reply back to transmitter) ─
+volatile uint8_t    rxFlag      = 0;
+volatile uint32_t   rxCounter   = 0;
 CAN_TxHeaderTypeDef TxHeader;
 uint8_t             TxData[8];
 uint32_t            TxMailbox;
 
-// ── Servo control ─────────────────────────────────────────────
-volatile uint8_t  servoSweeping  = 0;   // 1 = sweep active
-uint32_t          sweepLastTick  = 0;   // timestamp for sweep timing
-int16_t           sweepAngle     = 90;  // current angle 0-180
-int8_t            sweepDirection = 1;   // +1 or -1
+// ── Wiper state ───────────────────────────────────────────────
+uint8_t  wiperMode      = 0;      // current mode 0-4
+uint8_t  wiperActive    = 0;      // 1 = sweeping
+int16_t  sweepAngle     = 90;     // current angle 0-180
+int8_t   sweepDirection = 1;      // +1 or -1
+uint32_t sweepLastTick  = 0;      // last step timestamp
+uint32_t intermitLastTick = 0;    // for intermittent pause timing
+uint8_t  intermitPhase  = 0;      // 0=sweeping, 1=paused
+
+// ── Sweep speed per mode (milliseconds between each 2deg step)
+// Lower = faster sweep
+const uint16_t sweepDelay[5] = {
+  0,    // mode 0: OFF (unused)
+  25,   // mode 1: INTERMITTENT (slow step speed but with pauses)
+  18,   // mode 2: SLOW
+  10,   // mode 3: MEDIUM
+  4     // mode 4: FAST
+};
+
+// ── Intermittent pause duration (ms between sweeps) ──────────
+const uint16_t intermitPause[5] = {
+  0,     // OFF
+  3000,  // INTERMITTENT: 3 second pause between sweeps
+  0,     // SLOW: continuous
+  0,     // MEDIUM: continuous
+  0      // FAST: continuous
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -87,22 +106,31 @@ int fputc(int ch, FILE *f)
   return ch;
 }
 
-// ── Convert angle (0-180°) to PWM pulse width (1000-2000μs) ──
+// ── Set servo angle 0-180 degrees ────────────────────────────
 void Servo_SetAngle(uint8_t angle)
 {
-  // Clamp angle to valid range
   if (angle > 180) angle = 180;
-
-  // Map 0-180° → 1000-2000 timer counts (at 1MHz = 1μs per count)
+  // Map 0-180 deg → 1000-2000 us pulse (at 1MHz timer = 1 count per us)
   uint32_t pulse = 1000 + ((uint32_t)angle * 1000 / 180);
-
   __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, pulse);
 }
 
-// ── Stop servo at center position ────────────────────────────
-void Servo_Stop(void)
+void Servo_Park(void)
 {
-  Servo_SetAngle(90);   // park at center
+  Servo_SetAngle(90);   // center position = wipers parked
+}
+
+const char* GetModeName(uint8_t mode)
+{
+  switch(mode)
+  {
+    case 0: return "OFF";
+    case 1: return "INTERMITTENT";
+    case 2: return "SLOW";
+    case 3: return "MEDIUM";
+    case 4: return "FAST";
+    default: return "UNKNOWN";
+  }
 }
 /* USER CODE END 0 */
 
@@ -139,7 +167,6 @@ int main(void)
   MX_CAN1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  // ── CAN Filter ───────────────────────────────────────────────
   CAN_FilterTypeDef sFilterConfig;
   sFilterConfig.FilterBank           = 0;
   sFilterConfig.FilterMode           = CAN_FILTERMODE_IDMASK;
@@ -157,22 +184,21 @@ int main(void)
   if (HAL_CAN_ActivateNotification(&hcan1,
       CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)                 { Error_Handler(); }
 
-  // ── Start PWM for servo on TIM2 Channel 1 ───────────────────
+  // ── Start servo PWM ──────────────────────────────────────────
   if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)     { Error_Handler(); }
+  Servo_Park();
 
-  // ── Park servo at center position ───────────────────────────
-  Servo_SetAngle(90);
-
-  printf("=============================\r\n");
-  printf("  CAN Receiver + Servo Ready \r\n");
-  printf("  Waiting for rain sensor... \r\n");
-  printf("=============================\r\n");
+  printf("=====================================\r\n");
+  printf("  AUTOMATIC WIPER - RECEIVER         \r\n");
+  printf("  CAN → Wiper Speed Controller       \r\n");
+  printf("=====================================\r\n");
+  printf("Servo parked at center. Waiting...\r\n");
   /* USER CODE END 2 */
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // ── Check for new CAN message ─────────────────────────────
+    // ── Handle new CAN message ────────────────────────────────
     uint8_t localFlag = 0;
     __disable_irq();
     if (rxFlag == 1) { rxFlag = 0; localFlag = 1; }
@@ -180,75 +206,125 @@ int main(void)
 
     if (localFlag == 1)
     {
-      printf("---------------------------\r\n");
-      printf("CAN RX: ID=0x%lX Data[0]=%d\r\n", RxHeader.StdId, RxData[0]);
+      uint8_t newMode   = RxData[0];
+      uint8_t rainPct   = RxData[1];
+      uint16_t adcVal   = ((uint16_t)RxData[2] << 8) | RxData[3];
 
-      if (RxHeader.StdId == 0x100)   // rain sensor message
+      printf("\r\n=== WIPER MODE CHANGE ===\r\n");
+      printf("  Rain     : %d%%\r\n",   rainPct);
+      printf("  ADC      : %d\r\n",     adcVal);
+      printf("  Mode     : %s → %s\r\n", GetModeName(wiperMode),
+                                          GetModeName(newMode));
+
+      wiperMode = newMode;
+
+      if (wiperMode == 0)
       {
-        if (RxData[0] == 0x01)       // rain detected
-        {
-          servoSweeping = 1;
-          sweepAngle    = 90;
-          sweepDirection = 1;
-          printf("  → RAIN! Starting servo sweep\r\n");
-        }
-        else                          // rain stopped
-        {
-          servoSweeping = 0;
-          Servo_Stop();
-          printf("  → DRY. Servo stopped at center\r\n");
-        }
+        // ── OFF: park wipers ──────────────────────────────────
+        wiperActive   = 0;
+        intermitPhase = 0;
+        Servo_Park();
+        printf("  Wipers PARKED\r\n");
+      }
+      else
+      {
+        // ── Active mode: start/continue sweeping ──────────────
+        wiperActive    = 1;
+        intermitPhase  = 0;   // start sweeping immediately
+        sweepLastTick  = HAL_GetTick();
+        intermitLastTick = HAL_GetTick();
+        printf("  Wipers ACTIVE - %s\r\n", GetModeName(wiperMode));
+        printf("  Sweep delay: %d ms/step\r\n", sweepDelay[wiperMode]);
       }
 
-      // ── Send ACK back to transmitter ─────────────────────────
+      // ── Send ACK ─────────────────────────────────────────────
       HAL_Delay(50);
       TxHeader.StdId              = 0x200;
       TxHeader.ExtId              = 0x00;
       TxHeader.RTR                = CAN_RTR_DATA;
       TxHeader.IDE                = CAN_ID_STD;
-      TxHeader.DLC                = 1;
+      TxHeader.DLC                = 2;
       TxHeader.TransmitGlobalTime = DISABLE;
-      TxData[0]                   = servoSweeping;
+      TxData[0] = wiperMode;
+      TxData[1] = sweepDelay[wiperMode] / 10;
 
       uint8_t retries = 3;
-      HAL_StatusTypeDef txStatus  = HAL_ERROR;
-      while (retries > 0 && txStatus != HAL_OK)
+      HAL_StatusTypeDef txStatus = HAL_ERROR;
+      while (retries-- > 0 && txStatus != HAL_OK)
       {
         txStatus = HAL_CAN_AddTxMessage(&hcan1, &TxHeader, TxData, &TxMailbox);
-        if (txStatus != HAL_OK) { HAL_CAN_ResetError(&hcan1); HAL_Delay(10); retries--; }
+        if (txStatus != HAL_OK) { HAL_CAN_ResetError(&hcan1); HAL_Delay(10); }
       }
       if (txStatus == HAL_OK)
-        printf("  ACK sent: servo=%d\r\n", TxData[0]);
+        printf("  ACK sent to transmitter\r\n");
     }
 
-    // ── Non-blocking servo sweep ──────────────────────────────
-    // Uses HAL_GetTick() so sweep runs without blocking CAN reception
-    if (servoSweeping)
+    // ── Non-blocking wiper sweep engine ──────────────────────
+    if (wiperActive && wiperMode > 0)
     {
       uint32_t now = HAL_GetTick();
-      if (now - sweepLastTick >= 15)   // move every 15ms = smooth sweep
+
+      // ── Handle intermittent pause ─────────────────────────
+      if (wiperMode == 1 && intermitPhase == 1)
       {
-        sweepLastTick = now;
-        sweepAngle   += sweepDirection * 2;   // move 2° per step
-
-        if (sweepAngle >= 180)
+        // In pause phase — wait for pause duration then restart
+        if (now - intermitLastTick >= intermitPause[wiperMode])
         {
-          sweepAngle    = 180;
-          sweepDirection = -1;   // reverse direction
-          printf("Servo → reversing at %d deg\r\n", sweepAngle);
+          intermitPhase = 0;          // resume sweeping
+          sweepAngle    = 0;          // start from 0 deg
+          sweepDirection = 1;
+          sweepLastTick = now;
+          printf("Wiper sweep starting\r\n");
         }
-        else if (sweepAngle <= 0)
+        // else: still paused, do nothing
+      }
+      else
+      {
+        // ── Active sweep phase ──────────────────────────────
+        if (now - sweepLastTick >= sweepDelay[wiperMode])
         {
-          sweepAngle    = 0;
-          sweepDirection = 1;    // reverse direction
-          printf("Servo → reversing at %d deg\r\n", sweepAngle);
-        }
+          sweepLastTick = now;
+          sweepAngle   += sweepDirection * 2;   // 2 degrees per step
 
-        Servo_SetAngle((uint8_t)sweepAngle);
+          // ── Clamp and reverse at endpoints ───────────────
+          if (sweepAngle >= 180)
+          {
+            sweepAngle    = 180;
+            sweepDirection = -1;
+          }
+          else if (sweepAngle <= 0)
+          {
+            sweepAngle    = 0;
+            sweepDirection = 1;
+
+            // ── For intermittent: after one full sweep → pause
+            if (wiperMode == 1)
+            {
+              intermitPhase    = 1;
+              intermitLastTick = now;
+              Servo_Park();           // park during pause
+              printf("Wiper paused (%d ms)\r\n", intermitPause[wiperMode]);
+            }
+          }
+
+          if (intermitPhase == 0)
+            Servo_SetAngle((uint8_t)sweepAngle);
+        }
       }
     }
 
-    HAL_Delay(5);   // small delay — keeps loop responsive
+    // ── Print live wiper status every 2 seconds ───────────────
+    static uint32_t lastStatusPrint = 0;
+    if (HAL_GetTick() - lastStatusPrint >= 2000 && wiperActive)
+    {
+      lastStatusPrint = HAL_GetTick();
+      printf("Wiper: mode=%s angle=%d deg dir=%s\r\n",
+             GetModeName(wiperMode),
+             sweepAngle,
+             sweepDirection > 0 ? "→" : "←");
+    }
+
+    HAL_Delay(1);   // 1ms loop — keeps timing accurate
 
   /* USER CODE END WHILE */
   /* USER CODE BEGIN 3 */
