@@ -1,0 +1,11 @@
+../Core/Src/main.c:81:5:__io_putchar	1
+../Core/Src/main.c:91:6:Servo_SetAngle	2
+../Core/Src/main.c:103:6:Servo_Stop	1
+../Core/Src/main.c:113:5:main	17
+../Core/Src/main.c:263:6:SystemClock_Config	3
+../Core/Src/main.c:311:13:MX_CAN1_Init	2
+../Core/Src/main.c:348:13:MX_TIM2_Init	6
+../Core/Src/main.c:407:13:MX_USART2_UART_Init	2
+../Core/Src/main.c:440:13:MX_GPIO_Init	1
+../Core/Src/main.c:475:6:HAL_CAN_RxFifo0MsgPendingCallback	2
+../Core/Src/main.c:493:6:Error_Handler	1
